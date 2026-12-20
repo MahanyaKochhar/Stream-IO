@@ -6,9 +6,9 @@
 flowchart TD
     START([Start]) --> INIT[start_intake]
     INIT --> PARSE[parse_pdf<br/>LlamaParse to Markdown]
-    PARSE --> CLASSIFY{classify_document<br/>LLM: referral document?}
-    CLASSIFY -->|No| NOT_REFERRAL([Not a referral document])
-    CLASSIFY -->|Yes| EXTRACT[extract_fields<br/>Structured LLM output]
+    PARSE --> CLASSIFY{classify_document<br/>Decisions API: referral probability}
+    CLASSIFY -->|probability <= 0.65| NOT_REFERRAL([Not a referral document])
+    CLASSIFY -->|probability > 0.65| EXTRACT[extract_fields<br/>Structured LLM output]
     EXTRACT --> ROUTING{check_routing}
     ROUTING -->|Mismatch| HUMAN[human_review<br/>Interrupt for routing note]
     HUMAN --> REVIEWED([Routing review recorded])
@@ -28,6 +28,8 @@ flowchart TD
     end
 
     FINDINGS --> REVIEW[review_referral_packet<br/>Interrupt for editable findings and decision]
+    REVIEW -->|Question or missing name| CHAT[Review chat]
+    CHAT --> REVIEW
     REVIEW -->|Approve| APPROVED([Referral approved])
     REVIEW -->|Reject| REJECTED([Referral rejected])
 
@@ -39,95 +41,67 @@ flowchart TD
     class APPROVED success;
 ```
 
-## stream_agent
+## How Stream runs intake
 
-- `stream_agent` is the LangChain agent used by both frontend `useStream` hooks.
-- It is created with LangChain's `create_agent`, using UF Navigator through the shared
-  `ChatOpenAI` factory and its own [system prompt](../src/referral_intake/stream_agent.py).
-- LangChain agents run on LangGraph internally. Agent Server registers the agent under
-  `graphs` in `langgraph.json` to provide streaming, persistence, and review resumption.
-- Its only tool, `referral_intake`, runs the existing intake graph for the attached PDF.
-  The system prompt guides whether to reply or call it on each interaction;
-  no middleware forces a tool call or hides the tool.
-- The agent uses only LangChain's built-in `messages`, with no custom state schema.
-  Upload details travel in the user message's `additional_kwargs.referral`;
-  the tool reads them without asking the model to supply a file path.
-- Text and upload messages are checkpointed in the `stream_agent` thread. Identity,
-  capability, and completed-referral questions receive agent replies; unsupported
-  healthcare operations have no tool.
-- One PDF belongs to one thread. `New chat` starts another thread, while completed
-  intake is reused for later questions without calling the tool or parsing again.
-- Intake emits custom referral-state events for live progress. Its final state is
-  saved as the tool artifact and its text result returns to the agent for a concise reply.
-- A routing or clinical review interrupt pauses the tool call and the agent thread.
-  Review controls resume the same checkpoint; the composer becomes available again
-  after the agent finishes its response.
-- AI Elements renders attachment cards and streamed Markdown. A shimmering thinking
-  label covers empty model chunks, then `MessageResponse` updates as text arrives.
-  Internal metadata and tool messages remain hidden.
-- An upload without an instruction does not force intake. The agent asks what the
-  user wants and uses its prompt and tool description to decide on a later message.
-- Chat-only conversations are excluded from the referral queues.
-- Uploaded packets deferred by the user show as `Awaiting intake` in Processing.
-- The original `referral_intake` graph registration remains available for older
-  checkpoints; new chat traffic uses `stream_agent`.
+[Agent Server](../langgraph.json) exposes one assistant,
+[`stream_agent`](../src/referral_intake/stream_agent.py). Each chat has a thread
+ID and accepts one PDF. Attaching a file makes it available to the agent.
+If the task is unclear, Stream asks what to do.
 
-## Intake graph
+The [intake tool](../src/referral_intake/tools.py) reads the attachment from
+message metadata, checks its path against the thread workspace, and runs the
+[graph](../src/referral_intake/graph.py) in the same thread. Subsequent calls
+reuse the completed result. Stream can answer questions from that result and
+the parsed document, or display a read-only summary or findings card.
 
-Nodes return typed `Command(update=..., goto=...)` for routing. The only static
-edges are `START → start_intake` and
-`clinical_requirements → review_referral_packet`. `destinations` describes routes
-for diagram rendering; it does not execute them.
+## Branches and outcomes
 
-| Node | Action and next path |
-|---|---|
-| `start_intake` | Start packet progress → `parse_pdf`. |
-| `parse_pdf` | Save LlamaParse Markdown → `classify_document`. |
-| `classify_document` | LLM classification: referral → `extract_fields`; non-referral → `END`. |
-| `extract_fields` | Save typed `ReferralExtraction` → `check_routing`. |
-| `check_routing` | Matching specialty/subspecialty → `validate_patient`; otherwise → `human_review`. |
-| `human_review` | Interrupt for a non-empty routing note; save `human_reviewed` → `END`. |
-| `validate_patient` | Valid patient → `validate_insurance`; otherwise → `missing_information`. |
-| `validate_insurance` | Valid insurance → `clinical_requirements`; otherwise → `missing_information`. |
-| `missing_information` | Save `needs_information` and missing-field message → `END`. |
-| `clinical_requirements` | Run the clinical subgraph; return draft findings → `review_referral_packet`. |
-| `review_referral_packet` | Interrupt for edited findings, `decision`, and `reviewed_by`; save `referral_approved` or `referral_rejected` → `END`. |
+| Check | What happens |
+| --- | --- |
+| [Document classification](../src/referral_intake/classification.py) | OpenAI Decisions scores referral intent from Markdown. A probability of 0.65 or lower ends intake with `not_referral_document`. Parsing or API errors fail the run. |
+| Routing | A mismatch pauses for a routing note. Submitting it ends intake with `human_reviewed`. |
+| Patient and insurance | The first failed check ends intake with `needs_information`. Missing patient details skip the insurance check. Follow-up chat cannot change the result or approve the packet. |
+| Clinical requirements | The [subgraph](../src/referral_intake/clinical_requirements/graph.py) loads the knee skill. Navigator selects references, code compiles their requirements, and Navigator extracts supporting findings. Clinical gaps go to the coordinator for review. |
+| Final review | The coordinator can edit findings and record a named decision. The outcome becomes `referral_approved` or `referral_rejected`. |
 
-## Classification
+## Progress and review
 
-- The LLM returns `is_referral` and a short `reason` in `DocumentClassification`.
-  See [classification instructions](../src/referral_intake/classification.py).
-- Accept patient-specific referral intent, regardless of specialty or missing details.
-- Reject standalone records, blank forms, and unrelated documents without referral intent.
-- Rejection sets `not_referral_document`, skips extraction and review, and displays
-  “Not a referral document. Please upload a patient referral packet.”
-- Packet progress stays active through parsing and classification.
-- Empty Markdown, model failures, and invalid output are run errors.
+The tool streams public field changes through `referral_delta` and milestones
+through `referral_progress`. The frontend renders progress and uses LangGraph
+interrupts to display the appropriate review form. Raw Markdown and intermediate
+clinical data stay out of public referral snapshots.
 
-## Clinical subgraph
+During [clinical review](../src/referral_intake/nodes.py), the coordinator can
+ask questions about the packet without restarting intake. Review chat uses the
+referral and source text. A question keeps review open. An explicit approval or
+rejection requires the coordinator’s name from the form or conversation.
+The thread remains in `processing` until the decision is recorded.
 
-- Supports `orthopedics/knee`: ACL, meniscus, and osteoarthritis; general consultation
-  and surgical evaluation.
-- Skill selection, file loading, and requirement compilation are deterministic.
-- The LLM selects reference IDs and extracts findings from Markdown.
-- Requirements include IDs, display descriptions, optional `guidance`, required flags,
-  and sources. Findings include the requirement ID, documentation status, and value.
-- Coordinators review clinical gaps. Missing required patient or insurance data stops
-  the workflow before clinical extraction.
-- Automatic clinical follow-up, scheduling, and other specialties are not implemented.
+## Persistence and files
 
-## State and UI
+Agent Server stores threads and checkpoints in PostgreSQL. The
+[Docker configuration](../compose.local.yml) mounts the separate
+`referral-workspaces` volume at `/workspace`. Keep both volumes to preserve
+the conversation and its files.
 
-- `stream_agent` input: `messages`. Uploaded PDF details are message metadata;
-  the visible message text also tells the model that a PDF was attached.
-- The intake tool has no model-supplied arguments. It reads `pdf_path` and optional
-  `pdf_name` from the latest attached referral message.
-- Results: Markdown, classification, extracted fields, validated patient and insurance
-  data, and clinical findings.
-- Status: `outcome`, `message`, `missing_fields`, and `review_text` as applicable.
-- Clinical review pauses with an interrupt; an outcome may not yet exist.
-- `workflow` tracks progress; `ui` supplies temporary progress and review elements.
-  The final chat output is agent-generated text. Non-referrals display “Not a referral.”
-- `GraphDependencies` keeps service clients and routing policy outside saved state.
-  Subgraph input/output schemas keep internal instructions and working fields private.
-- See the [README](../README.md#restart-rebuild-and-storage) for persistence and PDF storage.
+| Path under `/workspace/<thread-uuid>/` | Contents |
+| --- | --- |
+| `source.pdf` | Original upload |
+| `.source.md` | Parsed document for follow-up questions |
+| `<thread-uuid>.json` | Public referral snapshot written at clinical review and updated after the decision |
+| `resources/` | Generated FHIR R5 files named `patient.json`, `service-request.json`, and `document-reference.json` |
+
+Filesystem tools use the thread directory as their root. Shell commands start
+there and can access the wider API container filesystem.
+
+## FHIR export
+
+After review, ask Stream to generate or regenerate resources from the snapshot.
+Packets that stop before clinical review lack this snapshot. Set
+`STREAM_FRONTEND_URL` before starting Docker if the browser-facing origin differs
+from `http://localhost:3000`. The [generator](../src/referral_intake/fhir.py)
+uses this origin for the PDF link in DocumentReference.
+
+Next.js fetches JSON files from the API and caches them under
+`data/outputs/<thread-uuid>/resources/` in the repository. Select a filename
+in chat or under **Outputs** in the referral viewer to preview and download it.

@@ -1,9 +1,13 @@
 {
   "$schema": "https://langgra.ph/schema.json",
-  "dependencies": ["."],
+  "dependencies": [
+    "."
+  ],
   "graphs": {
-    "stream_agent": "./src/referral_intake/stream_agent_server.py:stream_agent",
-    "referral_intake": "./src/referral_intake/server.py:graph"
+    "stream_agent": "./src/referral_intake/stream_agent_server.py:stream_agent"
   },
-  "env": ".env"
+  "env": ".env",
+  "http": {
+    "app": "./src/referral_intake/file_routes.py:app"
+  }
 }

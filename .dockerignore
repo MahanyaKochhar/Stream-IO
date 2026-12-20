@@ -1,0 +1,16 @@
+.git
+.env
+.env.*
+.venv
+.langgraph_api
+**/__pycache__
+.pytest_cache
+.ruff_cache
+frontend/node_modules
+frontend/.next
+data/uploads
+data/workspaces
+knee_test_suite
+.DS_Store
+
+data/outputs

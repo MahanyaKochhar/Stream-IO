@@ -1,4 +1,11 @@
 services:
   langgraph-api:
+    environment:
+      STREAM_FRONTEND_URL: ${STREAM_FRONTEND_URL:-http://localhost:3000}
+      N_JOBS_PER_WORKER: "2"
+    healthcheck:
+      timeout: 10s
     volumes:
-      - ./data/uploads:/uploads:ro
+      - referral-workspaces:/workspace
+volumes:
+  referral-workspaces:

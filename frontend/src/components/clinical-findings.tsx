@@ -2,7 +2,7 @@
 
 import { useRef, useState } from "react";
 import { Check, LoaderCircle, Pencil, X } from "lucide-react";
-import type { ClinicalRequirements, Finding } from "@/lib/referrals";
+import type { ClinicalRequirements, Finding, ReviewDraft } from "@/lib/referrals";
 
 type Props = {
   clinical: ClinicalRequirements;
@@ -10,6 +10,8 @@ type Props = {
   isLoading: boolean;
   respond: (response: unknown) => Promise<void>;
   submissionError: string | null;
+  draft: ReviewDraft;
+  onDraftChange: (draft: ReviewDraft) => void;
 };
 
 export function ClinicalFindings({
@@ -18,10 +20,12 @@ export function ClinicalFindings({
   isLoading,
   respond,
   submissionError,
+  draft: reviewDraft,
+  onDraftChange,
 }: Props) {
-  const [draft, setDraft] = useState(clinical.findings);
+  const draft = reviewDraft.findings;
   const [editing, setEditing] = useState<string | null>(null);
-  const [coordinator, setCoordinator] = useState("");
+  const coordinator = reviewDraft.reviewed_by;
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
@@ -37,8 +41,9 @@ export function ClinicalFindings({
   ).length;
 
   function editFinding(id: string, value: string) {
-    setDraft((current) =>
-      current.map(
+    onDraftChange({
+      ...reviewDraft,
+      findings: draft.map(
         (finding): Finding =>
           finding.requirement_id === id
             ? {
@@ -48,7 +53,7 @@ export function ClinicalFindings({
               }
             : finding,
       ),
-    );
+    });
   }
 
   async function decide(value: "approve" | "reject") {
@@ -145,7 +150,7 @@ export function ClinicalFindings({
                   />
                 ) : (
                   <p className="mt-1 whitespace-pre-wrap text-sm leading-6 text-slate-600">
-                    {finding.value || "Not documented in the packet."}
+                    {finding.value ?? ""}
                   </p>
                 )}
                 <p
@@ -210,7 +215,7 @@ export function ClinicalFindings({
                   autoComplete="name"
                   maxLength={120}
                   value={coordinator}
-                  onChange={(event) => setCoordinator(event.target.value)}
+                  onChange={(event) => onDraftChange({ ...reviewDraft, reviewed_by: event.target.value })}
                   disabled={disabled}
                   placeholder="Your name"
                   aria-describedby={error ? "review-error" : undefined}
@@ -241,10 +246,6 @@ export function ClinicalFindings({
                 </button>
               </div>
             </div>
-            <p className="mt-2 text-xs leading-5 text-slate-500">
-              Approval saves your edits and completes intake. Rejection saves
-              your edits and closes this referral as rejected.
-            </p>
             {(error || submissionError) && (
               <p
                 id="review-error"

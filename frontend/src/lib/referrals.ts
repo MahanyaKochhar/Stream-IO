@@ -2,7 +2,7 @@ import type { UIMessage } from "@langchain/langgraph-sdk/react-ui";
 import type { Message } from "@langchain/langgraph-sdk";
 
 export const AGENT_SERVER_URL =
-  process.env.NEXT_PUBLIC_LANGGRAPH_API_URL ?? "http://127.0.0.1:2024";
+  process.env.NEXT_PUBLIC_LANGGRAPH_API_URL ?? "http://127.0.0.1:8123";
 
 export const ASSISTANT_ID = "stream_agent";
 
@@ -79,7 +79,7 @@ export type ReferralExtraction = {
 export type ReferralState = {
   pdf_path?: string;
   pdf_name?: string;
-  markdown?: string;
+  document_classification?: { probability: number; is_referral?: boolean };
   extracted?: ReferralExtraction;
   patient?: Patient;
   insurance?: Insurance;
@@ -94,7 +94,13 @@ export type ReferralState = {
 export type ReviewInterrupt = {
   type: "clinical_review" | "routing_review";
   referral?: ReferralState;
+  review_chat?: ReviewChatTurn[];
+  error?: string;
 };
+
+export type ReviewChatTurn = { role: "human" | "assistant"; text: string };
+
+export type ReviewDraft = { findings: Finding[]; reviewed_by: string };
 
 export function referralState(
   values: Record<string, unknown> | null,
@@ -103,7 +109,8 @@ export function referralState(
   if (review?.referral) return review.referral;
   const messages = (values?.messages ?? []) as Message[];
   for (const message of [...messages].reverse()) {
-    if (message.type === "tool" && message.name === "referral_intake" && message.artifact) {
+    if (message.type === "tool" && message.name === "referral_intake" && message.status !== "error" &&
+        (message.artifact as ReferralState | undefined)?.pdf_path) {
       return message.artifact as ReferralState;
     }
     if (message.type === "human" && message.additional_kwargs?.referral) {
@@ -137,14 +144,18 @@ export type ReferralThread = {
   interrupts?: Record<string, { value: ReviewInterrupt }[]>;
 };
 
-export function patientName(state?: ReferralState | null): string {
-  if (!state) return "Processing referral";
+export function patientName(
+  state?: ReferralState | null,
+  showFallback = true,
+): string {
+  if (!state) return showFallback ? "Processing referral" : "";
 
   const patient = state.patient ?? state.extracted?.patient;
   const name = [patient?.first_name, patient?.last_name]
     .filter(Boolean)
     .join(" ");
 
+  if (!showFallback) return name;
   return name || state.pdf_name || fileName(state.pdf_path) || "Referral record";
 }
 
@@ -166,6 +177,7 @@ export function statusLabel(thread: ReferralThread): string {
   if (thread.status === "error") return "Needs attention";
   if (thread.status === "interrupted") return "Review needed";
   if (!thread.values?.outcome) return "Awaiting intake";
+  if (thread.values.outcome === "processing") return "Processing";
   if (thread.values?.outcome === "not_referral_document") return "Not a referral";
   if (thread.values?.outcome === "referral_approved") return "Approved";
   if (thread.values?.outcome === "referral_rejected") return "Rejected";

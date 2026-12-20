@@ -59,3 +59,4 @@ class ReferralState(
     missing_fields: NotRequired[list[str]]
     message: NotRequired[str]
     review_text: NotRequired[str]
+    review_chat: NotRequired[list[dict[str, str]]]

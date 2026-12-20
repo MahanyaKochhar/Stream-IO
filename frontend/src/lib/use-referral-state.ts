@@ -1,6 +1,7 @@
 "use client";
 
 import { useChannel, type UseStreamReturn } from "@langchain/react";
+import { useState } from "react";
 import {
   referralState,
   type ReferralState,
@@ -48,10 +49,34 @@ export function useReferralLive(stream: ReferralStream) {
     }
   }
   const saved = referralState(stream.values, stream.interrupt?.value);
-  const state = stream.isLoading && !stream.interrupt ? (live ?? saved) : saved;
+  const review = stream.interrupt;
+  const [lastReview, setLastReview] = useState<{
+    threadId: string | null;
+    id: string;
+    value: ReviewInterrupt;
+  } | null>(null);
+  if (review?.id && review.value?.referral &&
+      (lastReview?.threadId !== (stream.threadId ?? null) || lastReview?.id !== review.id)) {
+    setLastReview({ threadId: stream.threadId ?? null, id: review.id, value: review.value });
+  }
+
+  // The stream clears its interrupt and custom events before the resumed
+  // intake emits its first delta. Keep the checkpoint data during that gap.
+  const resumingReview = stream.isLoading && !review &&
+    lastReview && lastReview.threadId === stream.threadId &&
+    (!saved.outcome || saved.outcome === "processing" || saved.outcome === "human_review_required")
+    ? lastReview.value : undefined;
+  const state = stream.isLoading && !review
+    ? resumingReview?.referral
+      ? { ...resumingReview.referral, ...live }
+      : (live ?? saved)
+    : saved;
+  const resumeStage = resumingReview?.type === "clinical_review"
+    ? "coordinator_review" : "intake_details";
   return {
     state,
-    progress: stream.isLoading ? progress : undefined,
+    progress: stream.isLoading && (!resumingReview || progress?.stage === resumeStage)
+      ? progress : undefined,
   };
 }
 

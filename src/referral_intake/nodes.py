@@ -1,9 +1,13 @@
 """Node functions for the referral intake graph."""
 
+import json
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
+from langchain_core.runnables import RunnableConfig
+from langgraph.errors import GraphInterrupt
 from langgraph.graph import END
 from langgraph.types import Command, interrupt
 from pydantic import ValidationError
@@ -13,11 +17,13 @@ from referral_intake.clinical_requirements.models import (
     ClinicalRequirementsResult,
     ReferralDecision,
     ReferralReviewResponse,
+    ReviewChatIntent,
 )
 from referral_intake.dependencies import GraphDependencies
 from referral_intake.models import Insurance, Patient
 from referral_intake.public import public_referral
 from referral_intake.state import ReferralState
+from referral_intake.workspace import SOURCE_MARKDOWN, thread_directory, write_snapshot
 
 
 def start_intake(state: ReferralState) -> dict:
@@ -27,13 +33,19 @@ def start_intake(state: ReferralState) -> dict:
 
 def parse_pdf(
     state: ReferralState,
+    config: RunnableConfig,
     dependencies: GraphDependencies,
+    *,
+    workspace_root: Path | None = None,
 ) -> dict:
     """Parse the referral PDF into Markdown using LlamaParse."""
 
     markdown = dependencies.parser.parse(Path(state["pdf_path"]))
     if not markdown.strip():
         raise ValueError("The referral PDF produced empty Markdown.")
+    if workspace_root is not None:
+        root = thread_directory(workspace_root, config["configurable"]["thread_id"])
+        (root / SOURCE_MARKDOWN).write_text(markdown)
     return {"markdown": markdown}
 
 
@@ -187,29 +199,98 @@ def validate_insurance(
 
 def review_referral_packet(
     state: ReferralState,
+    config: RunnableConfig,
+    *,
+    workspace_root: Path | None = None,
+    answer_question: Callable | None = None,
 ) -> dict:
     """Pause for a human to approve or reject the referral packet."""
-
-    response = interrupt(
-        {
-            "type": "clinical_review",
-            "referral": public_referral(state),
-        }
-    )
-    review = ReferralReviewResponse.model_validate(response)
-    decision = review.decision
+    referral = public_referral(state)
     clinical = ClinicalRequirementsResult.model_validate(state["clinical_requirements"])
     expected_ids = {requirement.id for requirement in clinical.requirements}
-    finding_ids = [finding.requirement_id for finding in review.findings]
-    if len(finding_ids) != len(expected_ids) or set(finding_ids) != expected_ids:
-        raise ValueError("Reviewed findings must match the clinical requirements.")
+    chat = []
+    error = None
+    while True:
+        request = {"type": "clinical_review", "referral": referral}
+        if chat:
+            request["review_chat"] = chat.copy()
+        if error:
+            request["error"] = error
+        try:
+            response = interrupt(request)
+        except GraphInterrupt:
+            if workspace_root is not None:
+                write_snapshot(
+                    workspace_root, config["configurable"]["thread_id"], referral
+                )
+            raise
+        error = None
+        if isinstance(response, dict) and response.get("type") == "chat":
+            text = str(response.get("text", "")).strip()
+            chat.append({"role": "human", "text": text})
+            coordinator = str(response.get("reviewed_by") or "").strip()
+            answer = (
+                answer_question(
+                    json.dumps(referral), state["markdown"], chat.copy(), coordinator
+                ).result()
+                if answer_question is not None
+                else "Please use the referral review form to record your decision."
+            )
+            # Older checkpoints may contain a plain-text answer to a question.
+            intent = (
+                ReviewChatIntent(decision=None, reviewed_by=None, reply=answer)
+                if isinstance(answer, str)
+                else ReviewChatIntent.model_validate(answer)
+            )
+            name = (intent.reviewed_by or "").strip()
+            if name and not any(
+                name.casefold() in turn["text"].casefold()
+                for turn in chat
+                if turn["role"] == "human"
+            ):
+                name = ""
+            name = name or coordinator
+            if intent.decision is None or not name:
+                reply = intent.reply.strip() or (
+                    "What name should I record for the coordinator?"
+                    if intent.decision
+                    else "Could you clarify what you would like to do?"
+                )
+                chat.append({"role": "assistant", "text": reply})
+                continue
+            response = {
+                "decision": intent.decision,
+                "reviewed_by": name,
+                "findings": response.get(
+                    "findings", referral["clinical_requirements"]["findings"]
+                ),
+            }
 
+        try:
+            review = ReferralReviewResponse.model_validate(response)
+            finding_ids = [finding.requirement_id for finding in review.findings]
+            if (
+                len(finding_ids) != len(expected_ids)
+                or set(finding_ids) != expected_ids
+            ):
+                raise ValueError(
+                    "Reviewed findings must match the clinical requirements."
+                )
+        except (ValidationError, ValueError):
+            error = (
+                "The review could not be recorded. Check the reviewer name "
+                "and findings, then try again."
+            )
+            continue
+        break
+
+    decision = review.decision
     outcome = (
         "referral_approved"
         if decision is ReferralDecision.APPROVE
         else "referral_rejected"
     )
-    return {
+    result = {
         "clinical_requirements": ClinicalRequirementsResult(
             skill=clinical.skill,
             references=clinical.references,
@@ -221,6 +302,15 @@ def review_referral_packet(
         ),
         "outcome": outcome,
     }
+    if chat:
+        result["review_chat"] = chat
+    if workspace_root is not None:
+        write_snapshot(
+            workspace_root,
+            config["configurable"]["thread_id"],
+            public_referral({**state, **result}),
+        )
+    return result
 
 
 def missing_information(state: ReferralState) -> dict:

@@ -80,6 +80,16 @@ class ReferralDecision(StrEnum):
     REJECT = "reject"
 
 
+class ReviewChatIntent(BaseModel):
+    """Interpret the reviewer's message before recording a decision."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    decision: ReferralDecision | None
+    reviewed_by: str | None
+    reply: str
+
+
 class ReferralReviewResponse(BaseModel):
     """Editable findings and decision returned by the coordinator UI."""
 

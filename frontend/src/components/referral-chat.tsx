@@ -1,9 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { Fragment, useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { useStream } from "@langchain/react";
-import { isAIMessage, isToolMessage } from "@langchain/core/messages";
+import { type AIMessage, isAIMessage, isToolMessage } from "@langchain/core/messages";
 import type { Message as StoredMessage } from "@langchain/langgraph-sdk";
 import { ArrowUp, Check, CircleAlert, FileText, LoaderCircle, Paperclip, Pause, Plus, Wrench } from "lucide-react";
 import type { FileUIPart } from "ai";
@@ -44,7 +44,9 @@ import {
   automaticReferralUI,
   presentationMessages,
 } from "@/lib/referral-presentation";
+import { useReferralOutputs } from "@/components/referral-output";
 import { ReferralUIMessage } from "@/components/referral-ui";
+import { isReferralOutputPath, referralAssistantText, type ReferralOutput } from "@/lib/referral-files";
 import {
   respondToReview,
   useReferralLive,
@@ -56,6 +58,8 @@ import {
   referralMessage,
   type ReferralState,
   type ReviewInterrupt,
+  type ReviewDraft,
+  type ReviewChatTurn,
 } from "@/lib/referrals";
 
 type ReferralChatProps = { onReferralChange: () => void };
@@ -67,6 +71,9 @@ type ConversationProps = {
   stream: ReferralStream;
   embedded?: boolean;
   onNewChat?: () => void;
+  outputs?: ReferralOutput[];
+  onOpenOutput?: (path: string) => void;
+  reviewDraft?: ReviewDraft;
 };
 type UploadPhase = "uploading" | "sending" | null;
 
@@ -87,39 +94,21 @@ function getDisplayError(localError: string | null, runError: unknown) {
   return getErrorMessage(runError, "The agent run could not be completed.");
 }
 
-async function uploadFile(part: FileUIPart): Promise<{
-  path: string;
-  filename: string;
-}> {
+async function uploadFile(part: FileUIPart, threadId: string) {
   const blob = await fetch(part.url).then((response) => response.blob());
-  const file = new File([blob], part.filename ?? "referral.pdf", {
-    type: part.mediaType,
+  const response = await fetch(`/api/referrals/${threadId}/pdf`, {
+    method: "PUT",
+    headers: { "Content-Type": part.mediaType },
+    body: blob,
   });
-  const body = new FormData();
-  body.append("file", file);
-
-  const response = await fetch("/api/uploads", { method: "POST", body });
-  const result = (await response.json()) as {
+  const result = (await response.json().catch(() => ({}))) as {
     path?: string;
-    filename?: string;
     error?: string;
   };
-  if (!response.ok || !result.path || !result.filename) {
+  if (!response.ok || !result.path) {
     throw new Error(result.error ?? "Upload failed.");
   }
-  return {
-    path: result.path,
-    filename: result.filename,
-  };
-}
-
-async function ensureReferralThread(stream: ReferralStream): Promise<string> {
-  const metadata = { has_referral: true };
-  if (!stream.threadId) {
-    return (await stream.client.threads.create({ metadata })).thread_id;
-  }
-  await stream.client.threads.update(stream.threadId, { metadata });
-  return stream.threadId;
+  return { path: result.path, filename: part.filename ?? "referral.pdf" };
 }
 
 function PendingFile({
@@ -249,6 +238,9 @@ function ReferralChatPanel({
   stream,
   embedded = false,
   onNewChat,
+  outputs = [],
+  onOpenOutput,
+  reviewDraft,
 }: ConversationProps) {
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadPhase, setUploadPhase] = useState<UploadPhase>(null);
@@ -256,15 +248,21 @@ function ReferralChatPanel({
   const { state, progress } = useReferralLive(stream);
   const hasPacket = Boolean(state.pdf_path);
   const interrupt = stream.interrupt?.value;
-  const reviewPending = Boolean(interrupt);
+  const reviewPending = Boolean(interrupt) && state.outcome !== "needs_information";
+  const canChatDuringReview = embedded && reviewPending && interrupt?.type === "clinical_review";
   const uiMessages = automaticReferralUI(state, interrupt, progress);
   const savedMessages = (stream.values.messages ?? []) as StoredMessage[];
+  const pendingThread = useRef<string | null>(null);
   const presentations = presentationMessages(savedMessages);
-  const displayError = getDisplayError(uploadError, stream.error);
+  const displayError = getDisplayError(uploadError ?? interrupt?.error ?? null, stream.error);
 
   async function submitMessage(text: string) {
     if (!text) return;
     try {
+      if (canChatDuringReview) {
+        await respondToReview(stream, { type: "chat", text, ...reviewDraft });
+        return;
+      }
       await stream.submit({
         messages: [referralMessage(
           text,
@@ -289,9 +287,12 @@ function ReferralChatPanel({
     }
     setUploadPhase("uploading");
     try {
-      const uploaded = await uploadFile(part);
+      const threadId = stream.threadId ?? pendingThread.current ??
+        (await stream.client.threads.create()).thread_id;
+      pendingThread.current = threadId;
+      const uploaded = await uploadFile(part, threadId);
+      await stream.client.threads.update(threadId, { metadata: { has_referral: true } });
       setUploadPhase("sending");
-      const threadId = await ensureReferralThread(stream);
       await stream.submit(
         {
           messages: [
@@ -303,6 +304,7 @@ function ReferralChatPanel({
         },
         { threadId },
       );
+      pendingThread.current = null;
     } catch (error) {
       setUploadError(getErrorMessage(error, "Upload failed."));
       throw error;
@@ -324,24 +326,70 @@ function ReferralChatPanel({
   }
 
   const isWorking = Boolean(uploadPhase) || stream.isLoading;
-  const inputDisabled = isWorking || stream.isThreadLoading || reviewPending;
+  const inputDisabled = isWorking || stream.isThreadLoading || (reviewPending && !canChatDuringReview);
   const composerHint = reviewPending
-    ? "Complete review to continue"
+    ? canChatDuringReview ? "Ask questions or record a decision" : "Complete review to continue"
     : hasPacket
       ? null
       : "PDF · up to 15 MB";
-  const submitStatus = isWorking
-    ? "streaming"
-    : displayError
-      ? "error"
-      : "ready";
+  const submitStatus = isWorking ? "streaming" : "ready";
   const lastMessage = stream.messages.at(-1);
   const lastHumanIndex = stream.messages.findLastIndex((message) => message.type === "human");
-  const hasActiveToolCall = stream.messages.slice(lastHumanIndex + 1).some(
-    (message) => isAIMessage(message) && message.tool_calls?.some(
-      (call) => !stream.messages.some(
-        (item) => isToolMessage(item) && item.tool_call_id === call.id,
-      ) && stream.toolCalls.find((tool) => tool.callId === call.id)?.status !== "finished",
+  const callsByTurn = new Map<number, NonNullable<AIMessage["tool_calls"]>>();
+  let firstToolMessage: number | undefined;
+  for (const [index, message] of stream.messages.entries()) {
+    if (message.type === "human") firstToolMessage = undefined;
+    if (!isAIMessage(message) || !message.tool_calls?.length) continue;
+    firstToolMessage ??= index;
+    const calls = callsByTurn.get(firstToolMessage) ?? [];
+    calls.push(...message.tool_calls);
+    callsByTurn.set(firstToolMessage, calls);
+  }
+  const resultsByCall = new Map(stream.messages.filter(isToolMessage).map(
+    (message) => [message.tool_call_id, message],
+  ));
+  const outputsByReply = new Map<number, ReferralOutput[]>();
+  let replyIndex: number | undefined;
+  let generated = false;
+  let edited = new Set<string>();
+
+  function attachOutputs() {
+    if (replyIndex === undefined || (replyIndex > lastHumanIndex && isWorking)) return;
+    const files = generated ? outputs : outputs.filter(({ path }) => edited.has(path));
+    if (files.length) outputsByReply.set(replyIndex, files);
+  }
+
+  for (const [index, message] of stream.messages.entries()) {
+    if (message.type === "human") {
+      attachOutputs();
+      replyIndex = undefined;
+      generated = false;
+      edited = new Set();
+    }
+    if (!isAIMessage(message)) continue;
+    replyIndex = index;
+    for (const call of message.tool_calls ?? []) {
+      const result = resultsByCall.get(call.id ?? "");
+      if (!result || result.status === "error") continue;
+      const { command, file_path: filePath } = call.args;
+      if (call.name === "execute" && typeof command === "string" &&
+          /-m\s+referral_intake\.fhir\s+generate\b/.test(command)) {
+        generated = true;
+      }
+      if ((call.name === "write_file" || call.name === "edit_file") &&
+          typeof filePath === "string") {
+        const relative = filePath.replace(/^\//, "");
+        if (isReferralOutputPath(relative)) edited.add(relative);
+      }
+    }
+  }
+  attachOutputs();
+
+  const hasActiveToolCall = [...callsByTurn].some(([index, calls]) =>
+    index > lastHumanIndex && calls.some((call) =>
+      !resultsByCall.has(call.id ?? "") &&
+      !stream.toolCalls.some((tool) => tool.callId === call.id &&
+        (tool.status === "finished" || tool.status === "error")),
     ),
   );
   const lastAssistantText = lastMessage?.type === "ai"
@@ -397,6 +445,24 @@ function ReferralChatPanel({
     return content.includes("Attached PDF:");
   });
   const referralUIMessageId = intakeMessage?.id ?? attachmentMessage?.id;
+  const completedReviewChat = [...savedMessages].reverse().find((message) =>
+    message.type === "tool" && message.name === "referral_intake" &&
+    Array.isArray((message.artifact as { review_chat?: ReviewChatTurn[] } | undefined)?.review_chat),
+  );
+  const reviewChat = interrupt?.review_chat ??
+    (completedReviewChat?.type === "tool"
+      ? (completedReviewChat.artifact as { review_chat: ReviewChatTurn[] }).review_chat
+      : []);
+  const reviewConversation = reviewChat.map((turn, index) => (
+    <Message key={index} from={turn.role === "human" ? "user" : "assistant"}>
+      <p className="text-[11px] font-medium text-slate-400">
+        {turn.role === "human" ? "You" : "Stream"}
+      </p>
+      <MessageContent>
+        <MessageResponse>{turn.text}</MessageResponse>
+      </MessageContent>
+    </Message>
+  ));
 
   const composer = (
     <>
@@ -428,11 +494,11 @@ function ReferralChatPanel({
           </PromptInputTools>
           <PromptInputSubmit
             className="size-8 rounded-full bg-stream-blue text-white hover:bg-stream-teal disabled:bg-slate-200 disabled:text-slate-400"
-            disabled={Boolean(uploadPhase) || stream.isThreadLoading || reviewPending}
+            disabled={Boolean(uploadPhase) || stream.isThreadLoading || (reviewPending && !canChatDuringReview)}
             onStop={() => void stream.stop()}
             status={submitStatus}
           >
-            {!isWorking && !displayError ? (
+            {!isWorking ? (
               <ArrowUp className="size-4" />
             ) : undefined}
           </PromptInputSubmit>
@@ -456,7 +522,7 @@ function ReferralChatPanel({
       {hasConversation && (
         <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
           <span className="text-sm font-semibold text-stream-navy">Stream</span>
-          {onNewChat ? (
+          {onNewChat && (
             <button
               className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-stream-blue hover:bg-stream-blue/10 disabled:opacity-50"
               disabled={isWorking}
@@ -465,10 +531,6 @@ function ReferralChatPanel({
             >
               <Plus className="size-3.5" />New chat
             </button>
-          ) : (
-            <Link className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-stream-blue hover:bg-stream-blue/10" href="/">
-              <Plus className="size-3.5" />New chat
-            </Link>
           )}
         </div>
       )}
@@ -514,13 +576,13 @@ function ReferralChatPanel({
                   : message.content.map((part) =>
                       part.type === "text" && typeof part.text === "string" ? part.text : "",
                     ).join("");
-                const toolCalls = isAIMessage(message) ? message.tool_calls ?? [] : [];
+                const replyOutputs = outputsByReply.get(messageIndex) ?? [];
+                const reply = role === "ai" ? referralAssistantText(text) : text;
+                const toolCalls = callsByTurn.get(messageIndex) ?? [];
                 const currentTurn = messageIndex > lastHumanIndex;
                 const activities = toolCalls.map((call) => {
                   const live = stream.toolCalls.find((tool) => tool.callId === call.id);
-                  const result = stream.messages.find(
-                    (item) => isToolMessage(item) && item.tool_call_id === call.id,
-                  );
+                  const result = resultsByCall.get(call.id ?? "");
                   const failed = live?.status === "error" ||
                     (result && isToolMessage(result) && result.status === "error");
                   const status = failed ? "Failed"
@@ -529,7 +591,8 @@ function ReferralChatPanel({
                     : currentTurn && stream.isLoading ? "Running"
                     : currentTurn && displayError ? "Failed"
                     : "Stopped";
-                  return { id: call.id, name: call.name, status };
+                  const detail = call.args.command ?? call.args.file_path ?? call.args.path;
+                  return { id: call.id, name: call.name, status, detail };
                 });
                 const activeTool = activities.find((tool) => tool.status === "Running");
                 return (
@@ -539,7 +602,7 @@ function ReferralChatPanel({
                         <MessageContent className="w-full">
                           <Reasoning
                             isStreaming={Boolean(activeTool)}
-                            title={activeTool ? `Calling tool (${activeTool.name})` : "Tool activity"}
+                            title="Tool activity"
                           >
                             {activities.map((activity) => {
                               const Icon = activity.status === "Running" ? LoaderCircle
@@ -549,7 +612,13 @@ function ReferralChatPanel({
                               return (
                                 <div className="flex items-center gap-2 text-xs" key={activity.id}>
                                   <Wrench aria-hidden="true" className="size-3.5 shrink-0" />
-                                  <span className="font-medium text-slate-700">{activity.name}</span>
+                                  <span className="min-w-0 flex-1 truncate text-slate-700"
+                                    title={typeof activity.detail === "string" ? activity.detail : undefined}>
+                                    <span className="font-medium">{activity.name}</span>
+                                    {typeof activity.detail === "string" && (
+                                      <span className="ml-2 text-slate-500">{activity.detail}</span>
+                                    )}
+                                  </span>
                                   <Icon aria-hidden="true" className={`ml-auto size-3.5 shrink-0 ${activity.status === "Running" ? "animate-spin" : ""}`} />
                                   <span role="status">{activity.status}</span>
                                 </div>
@@ -559,7 +628,7 @@ function ReferralChatPanel({
                         </MessageContent>
                       </Message>
                     )}
-                    {(text || attachment?.pdf_path) && (
+                    {(reply || replyOutputs.length > 0 || attachment?.pdf_path) && (
                       <Message
                         className={role === "human" ? "max-w-[85%] items-end" : undefined}
                         from={role === "human" ? "user" : "assistant"}
@@ -582,29 +651,51 @@ function ReferralChatPanel({
                             </div>
                           </MessageContent>
                         )}
-                        {text && (
+                        {(reply || replyOutputs.length > 0) && (
                           <MessageContent className={role === "human"
                             ? "whitespace-pre-wrap break-words group-[.is-user]:rounded-2xl group-[.is-user]:bg-stream-blue/10 group-[.is-user]:text-stream-navy"
                             : "w-full break-words leading-relaxed text-slate-700"}>
                             {role === "ai"
-                              ? (
+                              ? reply && (
                                   <MessageResponse
+                                    controls={{ code: false }}
                                     isAnimating={message.id === streamingMessageId}
                                   >
-                                    {text}
+                                    {reply}
                                   </MessageResponse>
                                 )
                               : text}
+                            {replyOutputs.length > 0 && (
+                              <ul aria-label="Generated files" className="mt-2 space-y-1">
+                                {replyOutputs.map(({ name, path }) => (
+                                  <li key={path}>
+                                    <Link href={`/referrals/${stream.threadId}?${new URLSearchParams({ output: path })}`}
+                                      aria-label={`Preview ${name}`}
+                                      onClick={(event) => {
+                                        if (onOpenOutput && !event.metaKey && !event.ctrlKey &&
+                                            !event.shiftKey && !event.altKey) {
+                                          event.preventDefault();
+                                          onOpenOutput(path);
+                                        }
+                                      }}
+                                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm text-stream-blue hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-stream-blue">
+                                      <FileText aria-hidden="true" className="size-4 shrink-0" />
+                                      <span className="truncate">{name}</span>
+                                    </Link>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
                           </MessageContent>
                         )}
                       </Message>
                     )}
-                    {message.id === referralUIMessageId && referralUI}
+                    {message.id === referralUIMessageId && <>{referralUI}{reviewConversation}</>}
                   </Fragment>
                 );
               })}
 
-              {!referralUIMessageId && referralUI}
+              {!referralUIMessageId && <>{referralUI}{reviewConversation}</>}
 
               {isWorking && !hasActiveToolCall && !lastAssistantText.trim() && (
                 <Message from="assistant">
@@ -626,7 +717,9 @@ function ReferralChatPanel({
           </Conversation>
 
           <div className="border-t border-slate-100 bg-white p-4">
-            <div className="mx-auto w-full max-w-[560px]">{composer}</div>
+            <div className="mx-auto w-full max-w-[560px]">
+              {composer}
+            </div>
           </div>
         </>
       )}
@@ -674,7 +767,12 @@ function ChatSession({ onReferralChange, threadId, onReset }: ChatSessionProps) 
     };
   }, [activeThreadId, interruptId, isLoading, client, onReset]);
 
-  return <ReferralConversation stream={stream} onNewChat={() => onReset(null)} />;
+  const outputs = useReferralOutputs(
+    activeThreadId, isLoading ? null : stream.messages.length,
+  );
+  return <ReferralConversation stream={stream} outputs={outputs?.files}
+    onNewChat={() => onReset(null)} />;
+
 }
 
 export function ReferralChat(props: ReferralChatProps) {

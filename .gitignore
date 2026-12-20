@@ -12,8 +12,10 @@ dist/
 build/
 *.egg-info/
 /data/uploads/
+/data/workspaces/
 .ruff_cache
 .DS_Store
 .DS-Store
 /tests/
-/.dockerignore
+
+/data/outputs/

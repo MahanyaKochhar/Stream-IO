@@ -23,6 +23,8 @@ flowchart TD
     end
 
     FINDINGS --> REVIEW[review_referral_packet<br/>Interrupt for editable findings and decision]
+    REVIEW -->|Question or missing name| CHAT[Review chat]
+    CHAT --> REVIEW
     REVIEW -->|Approve| APPROVED([Referral approved])
     REVIEW -->|Reject| REJECTED([Referral rejected])
 

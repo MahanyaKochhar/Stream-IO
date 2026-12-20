@@ -2,7 +2,7 @@ import type { UIMessage } from "@langchain/langgraph-sdk/react-ui";
 import type { Message } from "@langchain/langgraph-sdk";
 
 export const AGENT_SERVER_URL =
-  process.env.NEXT_PUBLIC_LANGGRAPH_API_URL ?? "http://127.0.0.1:2024";
+  process.env.NEXT_PUBLIC_LANGGRAPH_API_URL ?? "http://127.0.0.1:8123";
 
 export const ASSISTANT_ID = "stream_agent";
 
@@ -94,7 +94,13 @@ export type ReferralState = {
 export type ReviewInterrupt = {
   type: "clinical_review" | "routing_review";
   referral?: ReferralState;
+  review_chat?: ReviewChatTurn[];
+  error?: string;
 };
+
+export type ReviewChatTurn = { role: "human" | "assistant"; text: string };
+
+export type ReviewDraft = { findings: Finding[]; reviewed_by: string };
 
 export function referralState(
   values: Record<string, unknown> | null,
@@ -103,7 +109,8 @@ export function referralState(
   if (review?.referral) return review.referral;
   const messages = (values?.messages ?? []) as Message[];
   for (const message of [...messages].reverse()) {
-    if (message.type === "tool" && message.name === "referral_intake" && message.artifact) {
+    if (message.type === "tool" && message.name === "referral_intake" && message.status !== "error" &&
+        (message.artifact as ReferralState | undefined)?.pdf_path) {
       return message.artifact as ReferralState;
     }
     if (message.type === "human" && message.additional_kwargs?.referral) {
